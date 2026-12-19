@@ -25,6 +25,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "sensor.h"
 
 /* USER CODE END Includes */
 
@@ -122,10 +123,10 @@ void MX_FREERTOS_Init(void) {
 
   /* Create the queue(s) */
   /* creation of sensorQueueScreen */
-  sensorQueueScreenHandle = osMessageQueueNew (4, 12, &sensorQueueScreen_attributes);
+  sensorQueueScreenHandle = osMessageQueueNew (4, sizeof(SensorData_t), &sensorQueueScreen_attributes);
 
   /* creation of sensorQueueComm */
-  sensorQueueCommHandle = osMessageQueueNew (10, 12, &sensorQueueComm_attributes);
+  sensorQueueCommHandle = osMessageQueueNew (10, sizeof(SensorData_t), &sensorQueueComm_attributes);
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */

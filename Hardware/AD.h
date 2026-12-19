@@ -13,5 +13,7 @@
 #define AD_ERR_DMA 2   // DMA启动失败
 
 uint8_t AD_Init(void);
+uint8_t AD_Read(uint16_t *light, uint16_t *raw);
 
 #endif
+
