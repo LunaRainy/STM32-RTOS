@@ -1,209 +1,124 @@
-# STM32-RTOS 环境监测终端
+# STM32 实验室机柜环境监测终端
 
-基于 STM32F103C8T6 + FreeRTOS 的四任务环境监测系统，采集光照强度与温度，通过 OLED 本地显示并支持串口上位机监控。
+[English](README.en.md) · [采集与报警](App/Task/SensorTask.c) · [串口记录器](tools/record.py) · [演示数据](tests/demo.txt)
 
-## 实物展示
-<img width="1280" height="720" alt="32c3be54d0e3b6142dafd826b3a3dc9a_720" src="https://github.com/user-attachments/assets/d9131027-49c3-449e-8b2f-25f76bf9a02f" />
+实验室把交换机、路由器和电源装进小机柜后，关门时散热可能变差。值班同学想知道温度是否连续超限、探头数据是否可信，以及恢复发生在什么时候。这个原型使用一块 STM32F103C8T6 做本地判断，一台已有的电脑通过 USB 串口记录数据。无需联网，拔掉电脑后板端仍按自己的采样周期运行。离线期间没有历史补传。
 
+![原项目硬件照片，界面以本版本源码为准](https://github.com/user-attachments/assets/d9131027-49c3-449e-8b2f-25f76bf9a02f)
 
-## 系统架构
+> 课程设计 / 毕业项目原型。阈值为演示选择，需按现场要求调整。原图展示基础硬件。新版尚待 Keil 整机构建、烧录和实物校准，不用于关键设备保护。
 
-```
-                     ┌──────────────────────────────────┐
-                     │      STM32F103C8T6               │
-                     │      FreeRTOS v10.3.1            │
-                     │                                  │
-   Light ─ PA0  ──┐  │  ┌────────────┐                 │
-   NTC   ─ PA1  ──┤  │  │    ADC1    │                 │
-                  ├──┼─→│  DMA CIRC  │                 │
-                  │  │  └─────┬──────┘                 │
-                  │  │        │                         │
-                  │  │        ▼                         │
-                  │  │  ┌───────────┐                   │
-                  │  │  │SensorTask │                   │
-                  │  │  │500ms      │                   │
-                  │  │  └─┬──────┬──┘                   │
-                  │  │    │      │                      │
-                  │  │    ▼      ▼                      │
-                  │  │  ┌───┐  ┌───┐                    │
-                  │  │  │Q1 │  │Q2 │                    │
-                  │  │  │4x │  │10x│                    │
-                  │  │  └─┬─┘  └─┬─┘                    │
-                  │  │    │      │                      │
-   Key1 ─ PB0 ─┐  │  │    ▼      ▼                      │
-   Key2 ─ PB11 ─┤  │  │ ┌─────┐ ┌──────┐               │
-               ├──┼──┼→│Input│ │Screen│  │Comm │       │
-               │  │  │ │20ms │ │Task  │  │Task  │       │
-               │  │  │ └──┬──┘ └──┬───┘  └──┬───┘       │
-               │  │  │    │       │         │            │
-               │  │  │    │  ┌────┘         │            │
-               │  │  │    │  │              │            │
-               │  │  │    │  ▼    ┌─────────┘            │
-               │  │  │    │ OLED  │ UART TX              │
-               │  │  │    │ I2C   │ 115200               │
-               │  │  │    │ Buzzer│                      │
-               │  │  │    │ LED1  │                      │
-               │  │  └────┴───────┴──────────────────────┘
-               │  │
-   PC ─────────┼──┼── USART1 (PA9/PA10)
-               │  │
-               └──┘
-```
+## 1. 先跑一次离线演示
 
-### 任务设计
+在仓库根目录运行 Python 3，回放不依赖第三方库。输出文件以追加模式写入，建议第一次使用空文件。
 
-| 任务 | 优先级 | 周期 | 栈大小 | 职责 |
-|------|--------|------|--------|------|
-| **InputTask** | High | 20ms | 512B | 按键扫描消抖，更新 `g_ctrl` 全局控制状态 |
-| **SensorTask** | AboveNormal | 500ms | 512B | ADC 均值滤波，NTC 二次曲线拟合，阈值判定 |
-| **CommTask** | Normal | 事件驱动 | 1024B | 串口格式化输出传感器数据到上位机 |
-| **ScreenTask** | BelowNormal | 事件驱动 | 512B | OLED 实时刷新亮度/温度/报警状态 |
+~~~sh
+python tools/record.py --replay tests/demo.txt --out demo.csv
+python tools/oled.py 0
+~~~
 
-### 任务间通信
+打开 CSV，按 seq 查看这组**合成数据**。第 1、2 条升温采样仍为 NORMAL，序号 3 是第三次 40 ℃，切换 HOT。序号 4 的 ADC 为 4095，状态变成 NTC_RANGE，温度列为空。序号 5、6 已降至 30 ℃，仍保留高温记忆，7 才解除。9 表示 DMA 无新数据，缺少 8，因此 sequence_break 为 1。回放直接读取状态字段，板端决策另由 C 测试验证。
 
-```
-InputTask ──g_ctrl (volatile全局变量)──→ ScreenTask  (控制OLED开关/报警使能)
-SensorTask ──sensorQueueScreen (4×12B)──→ ScreenTask   (传感器数据)
-SensorTask ──sensorQueueComm  (10×12B)─→ CommTask     (传感器数据)
-```
+received_utc 是电脑收到记录的时间，回放时为运行脚本的时间。event 标记本次记录的 START 和状态 CHANGE。序号断点可能来自丢包、重启、重复帧或跳号，单靠这一列无法定位原因。串口完全静默时工具会继续等待，没有离线告警。
 
-| 通信方式 | 适用场景 | 选择原因 |
-|----------|---------|---------|
-| 消息队列 | 传感器数据推送 | 流式数据不能丢帧，每个消费者独立消费 |
-| volatile 全局变量 | 按键控制信号 | 覆盖式写入，允许丢失中间值，原子性足够 |
+## 2. 硬件与启动
 
-## 硬件接线
+| 功能 | 接线及假设 |
+|---|---|
+| 主控 | STM32F103C8T6，使用原工程时钟配置，SWD 下载 |
+| 光敏分压 | PA0 / ADC1 IN0，ADC 越低显示越亮。百分比是相对值，不等同于 lux |
+| 温度分压 | PA1 / ADC1 IN1，3.3 V 经 10 kΩ 上拉至采样点，10 kΩ B3950 NTC 接地，参考电压与分压供电一致 |
+| OLED | I²C1 重映射 PB8 SCL、PB9 SDA，7 位地址 0x3C，HAL 传入 0x78 |
+| 按键 | PB0 切换显示，PB11 切换 LED 使能，内部上拉，按下接地 |
+| 状态灯 | PA6，低电平有效。默认使能，静音后仍记录状态 |
+| 串口 | USART1 PA9 TX 接转换器 RX，PA10 RX 接 TX，3.3 V TTL，共地，115200 8N1 |
 
-| 外设 | 接口 | 引脚 | 说明 |
-|------|------|------|------|
-| 光敏电阻 | ADC1_IN0 | PA0 | 分压电路，0-3.3V |
-| NTC 热敏电阻 | ADC1_IN1 | PA1 | 10K 上拉，B=3950 |
-| OLED SSD1306 | I2C1 | PB8-SCL, PB9-SDA | 0.96寸 128x64 |
-| Key1 | GPIO Input | PB0 (上拉) | 切换 OLED 显示开关 |
-| Key2 | GPIO Input | PB11 (上拉) | 切换报警使能 |
-| Buzzer | TIM2_CH3 PWM | PA2 | 动态变频报警音 |
-| LED1 | GPIO Output | PA6 | 报警指示灯 |
-| USART1 | UART | PA9-TX, PA10-RX | 115200bps, 上位机通信 |
+1. 打开 [Keil 工程](MDK-ARM/RTOS_Test1.uvprojx)，安装对应 STM32F1 设备包，按项目选择兼容 RVDS ARM_CM3 移植层的工具链。先 Rebuild，再通过 ST-Link 下载。新增算法为头文件，无需添加源文件组。
+2. 开机等第一批数据，检查明暗变化、温度方向、按键与 LED 极性。若模块自带分压，先核对阻值和方向。
+3. 执行下列命令。端口示例为 COM3，Linux 可用 /dev/ttyUSB0。录制时用 Ctrl+C 退出后再运行控制工具，避免争用端口。
 
-## 软件架构
+~~~sh
+python -m pip install pyserial
+python tools/record.py --port COM3 --out events.csv
+python tools/oled.py 0 --port COM3
+python tools/oled.py 1 --port COM3
+~~~
 
-```
-STM32-RTOS/
-├── App/Task/               # FreeRTOS 任务实现
-│   ├── InputTask.c         #   按键扫描 (20ms周期)
-│   ├── SensorTask.c        #   传感器采集处理 (500ms周期)
-│   ├── ScreenTask.c        #   OLED 显示刷新
-│   └── CommTask.c          #   串口数据上报
-├── Hardware/               # 外设驱动层
-│   ├── AD.c/h              #   ADC + DMA 初始化与校准
-│   ├── Key.c               #   按键消抖状态机
-│   ├── OLED.c/h            #   SSD1306 OLED 驱动
-│   ├── OLED_Font.c/h       #   字库
-│   ├── Serial.c/h          #   串口收发 + 中断回调
-│   ├── LED.c/h             #   LED 控制
-│   └── Buzzer.c/h          #   蜂鸣器 PWM 报警 (软件定时器变频)
-├── Global/                 # 全局共享状态
-│   ├── app_state.c/h       #   ControlData_t 全局控制结构体
-├── Core/                   # STM32CubeMX 生成
-│   ├── Inc/                #   外设头文件
-│   └── Src/                #   外设初始化 + main.c + freertos.c
-├── Drivers/                # STM32 HAL 库 + CMSIS
-└── Middleware/             # FreeRTOS 内核 (v10.3.1)
-```
+## 3. 数据通路和调度
 
-### 关键设计决策
+~~~mermaid
+flowchart LR
+    A[ADC1] --> B[DMA circular]
+    B --> C[Half/full callback]
+    C --> D[SensorTask]
+    D --> E[PA6 LED]
+    D -->|4 items| F[ScreenTask]
+    D -->|10 items| G[CommTask]
+    F --> H[OLED]
+    G --> I[USART1 to CSV]
+    J[InputTask] --> K[g_ctrl]
+    L[UART RX] --> K
+    K --> D
+    K --> F
+~~~
 
-**1. DMA CIRCULAR 循环模式**
-- 双通道 × 10 深度缓冲区，DMA 自动回绕写，CPU 零参与
-- `AD_Init()` 只在任务启动后调用一次，避免重复启动导致 HAL_BUSY
-> 踩坑记录：[调试过程遇到的问题与修复](#调试过程遇到的问题与修复)
+| 任务 | CMSIS 优先级数值 / 栈字节 | 工作方式 |
+|---|---|---|
+| InputTask | 40 / 512 | 每 20 tick 扫描，稳定时间大于 20 tick 才更新 |
+| SensorTask | 32 / 512 | 1 kHz 内核节拍下每 500 tick 读取最新均值，驱动 LED 后分别投递 |
+| CommTask | 24 / 1024 | 等待队列，用有界格式化和 100 ms 发送超时输出 |
+| ScreenTask | 16 / 512 | 等待队列，关屏只清屏一次，继续消耗消息 |
 
-**2. NTC 温度计算**
-- 用二次曲线拟合替代 `logf()` 浮点对数运算
-- STM32F1 无硬件 FPU，`logf` 软件模拟耗时大，拟合仅需乘加指令
+[AD.c](Hardware/AD.c) 使用 40 个半字的循环缓冲区。每半区有 10 组光照和温度。回调只读已完成半区，两个均值打包成对齐的 32 位字，另用更新计数检测停滞。任务读取的是最近一组均值，并没有对整个 500 ms 窗口积分。中断需在 DMA 回绕覆盖该半区前完成，实板应测量最坏中断延迟。更新计数与均值分开读取，边界上可能相差一次回调。
 
-**3. 蜂鸣器报警**
-- FreeRTOS 软件定时器每 10ms 动态修改 TIM2 的 ARR 值
-- 实现 PWM 频率扫描，产生"滴-滴"变调报警音
+[消息结构](App/Task/sensor.h) 固定 12 字节。原队列按 12 字节复制较小对象，存在越界风险。当前按 sizeof 创建队列，并检查结构大小以匹配 CubeMX 配置。重新生成后复核 freertos.c。两个队列非阻塞投递，满时丢新样本，调试器可查看 screenDrops、commDrops 和 txErrors。屏幕故障不会阻止采集任务直接更新 LED，但原 OLED 驱动仍有无限等待调用。
 
-**4. 串口指令协议**
-- 帧格式：`0xAA + OLED_State(0/1) + 0xFF + 0x0D + 0x0A`
-- UART 中断 + 状态机解析，支持上位机远程切换 OLED 显示
+## 4. 温度与告警
 
-## 构建与烧录
+[monitor.h](App/Task/monitor.h) 每隔 5 ℃ 存一个 ADC 节点，共 19 点。用 R = 10000 × ADC / (4095 − ADC)，再按 1/T = 1/298.15 + ln(R/10000)/3950 得到理想温度（K）。固件用相邻点整数插值，单位 0.1 ℃。光照只用于辅助观察，关柜后变暗很常见，不能单独证明开关门或故障。
 
-### 环境
+| 编码 | 状态 | 判断及恢复 |
+|---|---|---|
+| 0 | NORMAL | 未锁存高温，包含连续确认阶段 |
+| 1 | HOT | 连续 3 次 ≥35.0 ℃ 进入，连续 3 次 ≤32.0 ℃ 解除。中间值重置连续次数，保留已有状态 |
+| 2 | ADC_INIT | 校准或启动失败，本次运行保持故障，检查后复位 |
+| 3 | DMA_STALE | 读取时更新计数未变，恢复更新后重新判断 |
+| 4 | NTC_RANGE | ADC 超出 462–3495，可能为断线、短路或超出模型范围，无法直接判定根因 |
 
-- **IDE**: Keil MDK v5
-- **代码生成**: STM32CubeMX
-- **调试器**: ST-Link / J-Link (SWD)
-- **编译**: ARM Compiler 5/6
+故障立即覆盖正常判定并清空连续计数，保留之前的高温锁存。使能时任意非零状态点亮 PA6。阈值持续满足且调度正常时，从越限到第三次采样理论约 1–1.5 s，未计探头热惯性。显示关闭不影响报警。没有蜂鸣器联动、联网或板载存储。
 
-### 步骤
+## 5. 串口协议
 
-1. 用 Keil MDK 打开 `MDK-ARM/RTOS_Test1.uvprojx`
-2. 编译 (F7)，确认 0 Error
-3. 连接 ST-Link，下载 (F8)
-4. 上电后 OLED 显示 "Brightness: xx% Temp: xx.x°C"
+上行替换旧版人类可读行，旧解析脚本需要升级。每行 ASCII，以 CR LF 结束。
 
-### 串口上位机
+~~~text
+ENV1,3,1419,400,46,1,1
+~~~
 
-- 波特率 115200，8N1
-- 数据格式：`B:xx% T:xx.x Trigger:0/1\r\n`
-- 上位机 Python 脚本
+依次为版本、32 位无符号采集序号、NTC 原始均值、温度乘十、相对亮度、状态码、LED 使能。状态 2/3 的传感器字段无效，状态 4 的温度无效。无效字段用 0 占位，记录器将无效温度和亮度留空。上行无 CRC，范围检查无法发现所有位错误。
 
-## 浏览器快速预览
+下行仅控制显示，按 HEX 发送，不追加其他字符。
 
-| 文件 | 说明 |
-|------|------|
-| [freertos.c](Core/Src/freertos.c) | FreeRTOS 任务创建、队列定义 |
-| [main.c](Core/Src/main.c) | 系统时钟配置、外设初始化、调度器启动 |
-| [AD.c](Hardware/AD.c) | ADC 校准 + DMA 启动逻辑 |
-| [Buzzer.c](Hardware/Buzzer.c) | PWM 变频报警实现 |
-| [FreeRTOSConfig.h](Core/Inc/FreeRTOSConfig.h) | 内核参数配置 |
+| 格式 | 关屏 | 开屏 |
+|---|---|---|
+| 兼容 | AA 00 FF 0D 0A | AA 01 FF 0D 0A |
+| CRC-8 | A5 00 59 0D 0A | A5 01 5E 0D 0A |
 
+[解析器](Hardware/control_rx.h) 收到完整帧才提交。新格式对头和参数计算 CRC-8/SMBUS，多项式 0x07，初值与最终异或为 0，无反射。字节间隔达到 50 ms 时在下一个字节到达时丢弃旧帧，错误字节可成为新帧头。无应答和身份认证，旧格式的合法状态翻转无法识别。
 
-# ：调试过程遇到的问题与修复
+## 6. 验证与现场验收
 
----
+~~~sh
+gcc -std=c11 -Wall -Wextra -Werror -IHardware tests/control_test.c -o rx_test
+./rx_test
+gcc -std=c11 -Wall -Wextra -Werror -IApp/Task tests/monitor_test.c -lm -o monitor_test
+./monitor_test
+python tests/replay.py
+~~~
 
-> 在基于 FreeRTOS 的传感器采集项目中，定位并修复了 ADC 连续模式 + CIRCULAR DMA 下的系统启动卡死问题，通过系统性排查排除了时间基、错误中断、DMA 状态冲突等多种假设，最终综合调整校准流程和缓冲区配置使系统稳定运行。
+Windows PowerShell 可给可执行文件名加 .exe。回放测试有意注入两行坏数据，会打印两条 Invalid ENV1 report。见 [CI](.github/workflows/uart.yml)。
 
-
-**STM32F103 ADC+DMA 连续模式下系统卡死的排查与修复**
-
-**项目背景：** 基于 FreeRTOS + STM32CubeMX 的嵌入式传感器采集项目，使用 ADC 连续转换模式 + CIRCULAR DMA 采集光敏电阻和 NTC 热敏电阻双通道数据，通过 FreeRTOS 消息队列将数据发送至 OLED 显示任务。
-
-**问题现象：** 系统上电后 OLED 无任何显示，整个系统无响应。调试发现程序卡死在 `AD_Init()` 函数中。将 CubeMX 中 ADC 连续模式关闭后，系统立即恢复正常。
-
-**排查过程：**
-
-1. **排查时间基问题：** 确认项目使用 TIM4 作为 HAL 时间基（非 SysTick），`HAL_GetTick()` 始终有效，校准函数的 10ms 超时机制正常工作，排除校准函数无限等待的可能性。
-
-2. **排查 ADC 错误中断：** 注册 `HAL_ADC_ErrorCallback` 回调并设置断点，程序运行期间该回调从未被触发，确认无 ADC 溢出（OVR）或 DMA 传输错误。
-
-3. **排查 DMA 状态冲突：** 编写测试代码在循环中重复调用 `HAL_ADC_Start_DMA`，系统仍然正常运行，`HAL_ADC_ErrorCallback` 依然未被触发，验证 HAL 库状态机处理无问题。
-
-4. **综合修复：** 在 CubeMX 重新生成代码时，对比新旧版本差异，一次性应用了以下三项修复：
-   - **开启 ADC 校准**：旧版跳过了 `HAL_ADCEx_Calibration_Start` 调用
-   - **增大 DMA 缓冲区深度**：缓冲区从 2 个元素扩至 20 个元素
-   - **增加错误返回值检查**：对校准和 DMA 启动函数增加 `HAL_OK` 检验
-   - 将采样周期从 1.5 Cycles 调至 55.5 Cycles，释放 70% 以上总线带宽
-
-**修复结果：** 修复后系统正常启动，连续模式下 ADC + DMA 稳定运行，双通道数据以 50ms 周期通过消息队列传输至显示任务，无丢帧或卡顿。
-
-**技术收获：**
-- 深入理解了 STM32F1 的 ADC 校准流程对系统启动稳定性的影响
-- 掌握了 ADC 连续模式下 DMA CIRCULAR 缓冲区的设计要点（传输计数 CNDTR 与回绕频率的平衡）
-- 学会了 CubeMX 生成代码与手动代码之间的衔接管理（哪些部分会被覆盖、哪些保留）
-- 积累了嵌入式系统调试的系统性方法论：先排除常见原因，再缩小范围，控制变量逐步验证
-
----
-
-## 关键词
-
-STM32F103、FreeRTOS、ADC、DMA CIRCULAR、STM32CubeMX、HAL 库、系统调试、控制变量法、OLED 显示、传感器采集
-
-## License
-
-MIT
+- 主机已验证 5,098 个非法单字节变体及恢复、16 个截断位置组合、连续帧、超时和计时回绕。
+- 扫描 4,096 个 ADC 码，模型有效区间内最大算法偏差 0.16749 ℃。未包含器件公差、热耦合、参考源和 ADC 误差。
+- ARM GCC 已单独编译 SensorTask、CommTask、ScreenTask、AD、Serial、app_state。完整 Keil 链接、栈余量和长时间运行仍待实测。
+- 上板验收建议用可调电阻代替探头。依次模拟 25、40、33、30 ℃ 并保存 CSV。关屏重做一次，再测试探头断开、按键静音及恢复。用调试器核对队列丢弃计数和任务栈余量，记录测试时长与固件版本。

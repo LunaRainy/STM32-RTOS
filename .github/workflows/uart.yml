@@ -1,0 +1,15 @@
+name: UART regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  parser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: gcc -std=c11 -Wall -Wextra -Werror -IHardware tests/control_test.c -o /tmp/control_test && /tmp/control_test
+      - run: |
+          test "$(python3 tools/oled.py 0)" = "a5 00 59 0d 0a"
+          test "$(python3 tools/oled.py 1)" = "a5 01 5e 0d 0a"
+      - run: gcc -std=c11 -Wall -Wextra -Werror -IApp/Task tests/monitor_test.c -lm -o /tmp/monitor && /tmp/monitor
+      - run: python3 tests/replay.py
